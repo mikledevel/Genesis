@@ -12,7 +12,7 @@ class JobQueueMixin:
             payload = {"url":url,"body":dict(body,event_id=f"handoff:{row[0]}"),"event_id":row[0]}
             return self.enqueue_outgoing(user_id,"handoff",payload,event_id=f"handoff:{row[0]}",conn=conn)
 
-    def enqueue_job(self, user_id, kind, payload, job_id=None):
+    def enqueue_job(self, user_id, kind, payload, job_id=None, request_hash=None, report_quote_id=None):
         job_id = job_id or uuid.uuid4().hex
         now = int(time.time())
         with self.write_transaction() as conn:
@@ -20,14 +20,49 @@ class JobQueueMixin:
                 conn.execute("SELECT id FROM users WHERE id=? FOR UPDATE", (user_id,))
             existing = conn.execute("SELECT id,kind,payload_json FROM background_jobs WHERE id=? AND user_id=?", (job_id,user_id)).fetchone()
             if existing:
+                saved=conn.execute('SELECT content FROM app_documents WHERE namespace=?',('job-request:'+job_id,)).fetchone()
+                if request_hash and saved and json.loads(saved[0])['hash'] != request_hash:
+                    raise ValueError('Idempotency key was used with a different request')
                 if existing[1] != kind or json.loads(existing[2]) != payload:
                     raise ValueError("Idempotency key was used with a different request")
                 return job_id
+            quote_document = None
+            if report_quote_id:
+                lock = " FOR UPDATE" if self.is_postgres else ""
+                row = conn.execute("SELECT content FROM app_documents WHERE namespace=?"+lock,('report-quotes:'+user_id,)).fetchone()
+                quote_document = json.loads(row[0]) if row else {'quotes':{}}
+                quote = quote_document['quotes'].get(report_quote_id)
+                if not quote:
+                    raise KeyError('Quote not found')
+                if quote.get('job_id'):
+                    assigned = conn.execute("SELECT id,kind,payload_json FROM background_jobs WHERE id=? AND user_id=?",(quote['job_id'],user_id)).fetchone()
+                    if assigned and assigned[1] == kind and json.loads(assigned[2]) == payload:
+                        if request_hash:
+                            conn.execute('INSERT INTO app_documents(namespace,content) VALUES (?,?) ON CONFLICT DO NOTHING',('job-request:'+job_id,json.dumps({'hash':request_hash,'job_id':assigned[0]})))
+                        return assigned[0]
+                    raise ValueError('This report quote already belongs to another forecast')
+                if quote['status'] != 'paid':
+                    raise ValueError('A confirmed paid report quote is required')
+            path = payload.get('path') or payload.get('dataset_path')
+            if path:
+                from app.db.artifacts import artifact_key
+                try:
+                    deleted = conn.execute("SELECT 1 FROM app_documents WHERE namespace=?",('deleted-source:'+artifact_key(path),)).fetchone()
+                except ValueError:
+                    deleted = None
+                if deleted:
+                    raise ValueError('The source dataset has been deleted')
             count = conn.execute("SELECT COUNT(*) FROM background_jobs WHERE user_id=? AND status IN ('pending','running')", (user_id,)).fetchone()[0]
             if count >= 2:
                 raise ValueError("At most two active jobs per account")
             conn.execute("INSERT INTO background_jobs(id,user_id,kind,payload_json,status,created_at,updated_at) VALUES (?,?,?,?,'pending',?,?)",
                          (job_id,user_id,kind,json.dumps(payload),now,now))
+            if request_hash:
+                conn.execute("INSERT INTO app_documents(namespace,content) VALUES (?,?)",('job-request:'+job_id,json.dumps({'hash':request_hash})))
+            if quote_document is not None:
+                quote_document['quotes'][report_quote_id]['job_id'] = job_id
+                conn.execute("UPDATE app_documents SET content=? WHERE namespace=?",(json.dumps(quote_document),'report-quotes:'+user_id))
+                conn.execute("INSERT INTO app_documents(namespace,content) VALUES (?,?)",('job-quote:'+job_id,json.dumps({'quote_id':report_quote_id})))
         return job_id
 
     def get_job(self, user_id, job_id):
@@ -76,8 +111,8 @@ class JobQueueMixin:
 
     def finish_job(self, job_id, result=None, error=None, attempt=None):
         with self.write_transaction() as conn:
-            conn.execute("UPDATE background_jobs SET status=?,result_json=?,error=?,updated_at=?,lease_until=0 WHERE id=? AND status='running' AND (CAST(? AS INTEGER) IS NULL OR attempts=?)",
-                         ("failed" if error else "succeeded", json.dumps(result,default=str),error,int(time.time()),job_id,attempt,attempt))
+            return bool(conn.execute("UPDATE background_jobs SET status=?,result_json=?,error=?,updated_at=?,lease_until=0 WHERE id=? AND status='running' AND (CAST(? AS INTEGER) IS NULL OR attempts=?)",
+                         ("failed" if error else "succeeded", json.dumps(result,default=str),error,int(time.time()),job_id,attempt,attempt)).rowcount)
 
     def enqueue_outgoing(self, user_id, kind, payload, event_id=None, conn=None):
         event_id = event_id or uuid.uuid4().hex

@@ -60,7 +60,9 @@ def checkout(quote_id: str, body: EmptyRequest, request: Request, user_id: str =
 def quote_report(quote_id: str, lang: Literal["en","ru"] = "en", format: Literal["html","csv"] = "html",
                  user_id: str = Depends(get_current_user_id)):
     try:
-        quote = ReportQuotes(GenesisDB(),user_id).get(quote_id)
+        store = ReportQuotes(GenesisDB(),user_id)
+        store.reconcile_delivery(quote_id)
+        quote = store.get(quote_id)
     except KeyError:
         raise HTTPException(status_code=404,detail="Quote not found") from None
     if quote["status"] != "ready" or not quote.get("report_snapshot"):

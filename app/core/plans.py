@@ -155,6 +155,9 @@ def gate_message(db, user_id: Optional[str], kind: str) -> Optional[str]:
     ('server_training' only says whether the plan has it; the monthly job count is start_server_job's business.)"""
     if not user_id or user_id == "anonymous":
         return None
+    from app.core.job_context import report_access
+    if kind in ("server_training","model") and report_access(db,user_id):
+        return None
     limits = limits_for(db, user_id)
     plan_id = db.get_user_plan(user_id)
     name = get_plan(plan_id)["name"]
@@ -188,11 +191,16 @@ def start_server_job(db, user_id: Optional[str]) -> Optional[str]:
     callers are not limited and not counted."""
     if not user_id or user_id == "anonymous":
         return None
+    from app.core.job_context import current_job, report_access
+    if report_access(db,user_id):
+        return None
+    context = current_job.get()
+    operation_id = context["id"] if context and context["user_id"] == user_id else None
     limit = limits_for(db, user_id)["server_jobs_per_month"]
     if limit is None:
         return None
     used = db.count_feature_use_this_month(user_id, SERVER_JOB)
-    if not db.claim_monthly_use(user_id, SERVER_JOB, limit):
+    if not db.claim_monthly_use(user_id, SERVER_JOB, limit, operation_id=operation_id):
         plan_id = db.get_user_plan(user_id)
         return (f"The {get_plan(plan_id)['name']} plan allows {limit} server training jobs per month and {used} have been used "
                 f"(the count restarts on the 1st)." + _upgrade_hint(plan_id) + " Training on your own computer is free and not counted.")

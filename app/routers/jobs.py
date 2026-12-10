@@ -1,6 +1,6 @@
 from typing import Literal, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.core.auth import get_current_user_id
 from app.db.database import GenesisDB
 
@@ -8,11 +8,15 @@ router = APIRouter()
 
 
 class JobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     kind: Literal["model_build","retrain","improve","train","forecast","code_generate","model_create"]
     payload: dict = Field(default_factory=dict)
+    report_quote_id: str | None = Field(default=None,min_length=1,max_length=200)
 
     @model_validator(mode="after")
     def validate_payload(self):
+        if self.report_quote_id and self.kind != "forecast":
+            raise ValueError("Report quotes can only start a forecast")
         from app.api.contracts import DatasetBuildRequest, RetrainRequest
         from app.core.tool_contracts import TrainArgs, ForecastArgs, CodeArgs, CreateModelArgs
         if self.kind == "model_build":
@@ -44,10 +48,11 @@ class JobRequest(BaseModel):
 
 
 class ForecastPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     dataset_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     date_column: str = Field(min_length=1, max_length=200)
     target_column: str = Field(min_length=1, max_length=200)
-    horizon: int = Field(default=14, ge=1, le=365)
+    horizon: int = Field(default=14, ge=1, le=365, strict=True)
     agg: Literal["sum", "mean"] = "sum"
 
     @model_validator(mode="after")
@@ -77,6 +82,8 @@ def preview_forecast(body: ForecastPreview, user_id: str = Depends(get_current_u
     db = GenesisDB()
     frame = _owned_table(db, user_id, body.dataset_id)
     try:
+        from app.core.forecast_validation import inspect_forecast
+        validation = inspect_forecast(frame,body.date_column,body.target_column,body.horizon,body.agg)
         series, info = prepare_series(frame, body.date_column, body.target_column, body.agg)
     except ValueError as error:
         if "finite numeric" in str(error):
@@ -90,21 +97,40 @@ def preview_forecast(body: ForecastPreview, user_id: str = Depends(get_current_u
     zero_share = float((series == 0).mean())
     if zero_share >= 0.4:
         warnings.append("Many periods have zero values. Sparse sales require special care; do not use this as an inventory purchase plan.")
-    return {"points": len(series), "frequency": info["freq"], "gaps": info.get("gaps", 0),
-            "duplicates": info.get("duplicates", 0), "warnings": warnings,
-            "eligible": len(series) >= need and body.horizon <= horizon_limit,
-            "minimum_points": need, "maximum_horizon": horizon_limit,
-            "can_run": plans.gate_message(db, user_id, "server_training") is None,
-            "note": "Preview does not start training or charge a fee. Price for a reviewed one-off report is agreed separately."}
+    from app.core.report_quotes import ReportQuotes
+    quotes = [q for q in ReportQuotes(db,user_id).list() if q['status'] == 'paid' and not q.get('job_id')]
+    reason = plans.gate_message(db,user_id,'server_training') or plans.gate_message(db,user_id,'model')
+    can_run = reason is None or bool(quotes)
+    return {"contract_version":1,"points":len(series),"frequency":info['freq'],"gaps":info.get('gaps',0),
+            "duplicates":info.get('duplicates',0),"warnings":warnings,"eligible":validation['eligible'],
+            "minimum_points":need,"maximum_horizon":horizon_limit,"can_run":can_run,
+            "validation":{k:v for k,v in validation.items() if k not in ('info','points')},
+            "parameters":body.model_dump(),"report_quotes":quotes,
+            "access":{"can_run":can_run,"reason_code":None if can_run else 'report_access_required',
+                      "message":None if can_run else 'An agreed paid one-off report or existing server-training access is required. No subscription is bought here.'},
+            "note":"Preview does not train a model or charge a fee."}
+
 
 
 @router.post("/api/jobs", status_code=202)
 def create_job(body: JobRequest, user_id: str = Depends(get_current_user_id),
                idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key")):
-    from app.core.usage import operation_key
+    from app.core.usage import operation_key, fingerprint
     from app.core import plans
     db = GenesisDB()
-    reason = plans.gate_message(db,user_id,"server_training")
+    requested_id = operation_key(user_id,"job",idempotency_key)
+    request_hash = fingerprint(body.model_dump(exclude_none=True))
+    if requested_id:
+        saved = db.read_document('job-request:'+requested_id,{})
+        actual_id = saved.get('job_id',requested_id)
+        previous = db.get_job(user_id,actual_id)
+        if previous and saved:
+            if saved['hash'] != request_hash:
+                raise HTTPException(status_code=409,detail="Idempotency key was used with a different request")
+            return {"job_id":actual_id,"status_url":f"/api/jobs/{actual_id}","contract_version":1}
+    if body.report_quote_id and not db.is_email_verified(user_id):
+        raise HTTPException(status_code=403,detail={"code":"email_unverified","message":"Verify your email before starting a paid report."})
+    reason = None if body.report_quote_id else (plans.gate_message(db,user_id,"server_training") or (plans.gate_message(db,user_id,"model") if body.kind == "forecast" else None))
     if reason:
         raise HTTPException(status_code=403,detail=reason)
     from app.core.paths import is_owned_path
@@ -119,13 +145,23 @@ def create_job(body: JobRequest, user_id: str = Depends(get_current_user_id),
     if not db.restore_artifact(path) or not Path(path).is_file():
         raise HTTPException(status_code=404, detail="Dataset not found")
     if body.kind == "forecast":
+        from app.core.forecast_validation import inspect_forecast
         from app.core.agent import GenesisAgent, AgentResponse
         agent = GenesisAgent(db=db)
         agent.current_user_id = user_id
         prepared = agent._prepare_forecast("", data)
         if isinstance(prepared, AgentResponse):
             raise HTTPException(status_code=422, detail={"message": prepared.message, **(prepared.data or {})})
+        try:
+            validation = inspect_forecast(prepared['df'],prepared['date_column'],prepared['target_column'],prepared.get('horizon'),prepared['agg'])
+        except (ValueError,TypeError) as error:
+            raise HTTPException(status_code=422,detail={"code":"invalid_series","message":str(error)}) from None
+        if not validation['eligible']:
+            issue=validation['issues'][0]
+            raise HTTPException(status_code=422,detail={"code":issue['code'],"message":issue['message'],"validation":validation})
+        display = {k:data[k] for k in ("value_unit","decision_goal","language","metric_name") if k in data}
         data = {k: v for k, v in prepared.items() if k != "df" and v is not None}
+        data.update(display)
     if body.kind in {"retrain", "improve"}:
         from app.core.engine.registry import ModelRegistry
         try:
@@ -135,10 +171,14 @@ def create_job(body: JobRequest, user_id: str = Depends(get_current_user_id),
         if (record.get("metadata") or {}).get("author") != user_id:
             raise HTTPException(status_code=404, detail="Model not found")
     try:
-        jid = db.enqueue_job(user_id,body.kind,data,operation_key(user_id,"job",idempotency_key))
+        if body.report_quote_id:
+            data['_report_quote_id'] = body.report_quote_id
+        jid = db.enqueue_job(user_id,body.kind,data,requested_id,request_hash=request_hash,report_quote_id=body.report_quote_id)
+    except KeyError:
+        raise HTTPException(status_code=404,detail="Quote not found") from None
     except ValueError as error:
         raise HTTPException(status_code=409,detail=str(error)) from error
-    return {"job_id":jid,"status_url":f"/api/jobs/{jid}"}
+    return {"job_id":jid,"status_url":f"/api/jobs/{jid}","contract_version":1}
 
 
 @router.get("/api/jobs")
@@ -151,12 +191,16 @@ def get_job(job_id: str,user_id: str = Depends(get_current_user_id)):
     job = GenesisDB().get_job(user_id,job_id)
     if not job:
         raise HTTPException(status_code=404,detail="Job not found")
-    return job
+    from app.api.forecast_contract import job_contract
+    return job_contract(job,GenesisDB(),user_id)
 
 
 @router.delete("/api/jobs/{job_id}")
 def cancel_job(job_id: str,user_id: str = Depends(get_current_user_id)):
-    if not GenesisDB().cancel_job(user_id,job_id):
+    db = GenesisDB()
+    if not db.get_job(user_id,job_id):
+        raise HTTPException(status_code=404,detail="Job not found")
+    if not db.cancel_job(user_id,job_id):
         raise HTTPException(status_code=409,detail="Job not found or already finished")
     return {"status":"cancelled"}
 
@@ -164,12 +208,16 @@ def cancel_job(job_id: str,user_id: str = Depends(get_current_user_id)):
 @router.get("/api/jobs/{job_id}/report")
 def job_report(job_id: str, lang: Literal["en", "ru"] = "en", format: Literal["html", "csv"] = "html",
                user_id: str = Depends(get_current_user_id)):
-    job = GenesisDB().get_job(user_id, job_id)
+    db = GenesisDB()
+    job = db.get_job(user_id, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     if job["kind"] != "forecast" or job["status"] != "succeeded":
         raise HTTPException(status_code=409, detail="A completed forecast is required")
-    snapshot = ((job.get("result") or {}).get("data") or {}).get("report_snapshot")
+    from app.api.forecast_contract import check_report_access
+    check_report_access(db,user_id,job_id)
+    from app.core.forecast_reports import job_snapshot
+    snapshot = job_snapshot(job)
     if not snapshot:
         raise HTTPException(status_code=409, detail="This older forecast has no report snapshot. Create a new forecast to export it.")
     from app.api.forecast_download import forecast_download

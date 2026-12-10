@@ -8,7 +8,7 @@ from app.deps import (
     StaticFiles,
     _allowed_origins
 )
-from app.routers import auth, pages, chat_agent, marketplace, ml, bots, admin, crypto, jobs, pilot, report_quotes
+from app.routers import auth, pages, chat_agent, marketplace, ml, bots, admin, crypto, jobs, pilot, report_quotes, datasets
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -62,6 +62,7 @@ app.include_router(admin.router)
 app.include_router(jobs.router)
 app.include_router(pilot.router)
 app.include_router(report_quotes.router)
+app.include_router(datasets.router)
 
 if __name__ == "__main__":
     import uvicorn

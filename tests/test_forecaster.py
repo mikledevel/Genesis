@@ -126,7 +126,7 @@ def test_prediction_intervals_are_checked_out_of_sample():
 
 def test_a_short_series_is_refused_clearly_and_a_borderline_one_is_flagged():
     with pytest.raises(ValueError, match="needs at least"):
-        run(series(15), 7)
+        run(series(15), 2)
     m = run(series(40), 7)["metrics"]
     assert m["trust"]["level"] in ("medium", "low") and any("короткий" in t for t in m["trust"]["reasons"])
 
@@ -178,7 +178,9 @@ def test_agent_forecasts_and_registers_with_a_chart_payload(agent):
     series(400).assign(id=np.arange(400)).to_csv("datasets/s.csv", index=False)
     r = agent._do_forecast("прогноз продаж на 2 недели вперёд", {"path": "datasets/s.csv"})
     assert r.success, r.message
-    assert "Forecast of «sales»" in r.message and "next 14 days" in r.message and "Reliability" in r.message and "| Date | Forecast | 80% range |" in r.message
+    assert "прогноз «sales»" in r.message and "14 периодов" in r.message
+    assert r.data["explanation_facts"]["horizon"] == 14
+    assert "не гарантированный спрос" in r.message
     d = r.data["forecast"]
     assert d["freq"] == "D" and len(d["future"]["values"]) == 14 == len(d["future"]["lower"]) and len(d["history"]["dates"]) == len(d["history"]["values"]) >= 60
     rec = agent.registry.get_record(r.data["model_id"])
@@ -232,7 +234,7 @@ def test_agent_dispatch_and_prompt_know_the_forecast_tool(agent):
     assert "forecast_model" in GenesisAgent.SYSTEM_PROMPT and "NOT a forecast" in GenesisAgent.SYSTEM_PROMPT
     series(300).to_csv("datasets/s.csv", index=False)
     with patch.object(agent, "_call_llm", return_value={"tool": "forecast_model", "args": {"path": "datasets/s.csv", "horizon": 7, "horizon_unit": "day"}, "message": "ok"}):
-        resp = agent.process("forecast", "c1", user_id="u1")
+        resp = agent.process("forecast next 7 days; units: pieces; goal: review the sales target", "c1", user_id="u1")
     assert resp.success and resp.data["route"] == "forecast"
 
 

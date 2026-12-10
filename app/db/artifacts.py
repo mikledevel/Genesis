@@ -31,6 +31,8 @@ class ArtifactMixin:
         key = artifact_key(file)
         with self.write_transaction() as conn:
             conn.execute("SELECT id FROM users WHERE id=? FOR UPDATE",(user_id,))
+            if conn.execute("SELECT 1 FROM app_documents WHERE namespace=?",("deleted-source:"+key,)).fetchone():
+                raise ValueError("The source dataset has been deleted")
             used = conn.execute("SELECT COALESCE(SUM(size_bytes),0) FROM artifact_files WHERE user_id=? AND path<>?",(user_id,key)).fetchone()[0]
             if used + size > 500*1024*1024:
                 raise ValueError("Persistent artifact storage is full for this account")
@@ -39,30 +41,40 @@ class ArtifactMixin:
                          (key,user_id,hashlib.sha256(data).hexdigest(),size,data,int(time.time())))
 
     def restore_artifact(self,path):
-        if not self.is_postgres:
-            return Path(path).exists()
-        key = artifact_key(path)
-        with self._connect() as conn:
-            row = conn.execute("SELECT sha256,content FROM artifact_files WHERE path=?",(key,)).fetchone()
-        if not row:
-            return Path(path).exists()
-        destination = Path(key)
-        data = bytes(row[1])
-        if hashlib.sha256(data).hexdigest() != row[0]:
-            raise ValueError("Artifact checksum mismatch")
-        if destination.exists() and hashlib.sha256(destination.read_bytes()).hexdigest() == row[0]:
-            return True
-        destination.parent.mkdir(parents=True,exist_ok=True)
-        fd, temporary = tempfile.mkstemp(dir=destination.parent,prefix=".restore-")
         try:
-            with os.fdopen(fd,"wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary,destination)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
-        return True
+            key = artifact_key(path)
+        except ValueError:
+            if not self.is_postgres:
+                return Path(path).exists()
+            raise
+        with self.write_transaction() as conn:
+            if self.is_postgres:
+                owner = conn.execute("SELECT user_id FROM artifact_files WHERE path=?",(key,)).fetchone()
+                if owner:
+                    conn.execute("SELECT id FROM users WHERE id=? FOR UPDATE",(owner[0],))
+            if conn.execute("SELECT 1 FROM app_documents WHERE namespace=?",("deleted-source:"+key,)).fetchone():
+                return False
+            row = conn.execute("SELECT sha256,content FROM artifact_files WHERE path=?",(key,)).fetchone()
+            if not row:
+                return Path(path).exists()
+            destination = Path(key)
+            data = bytes(row[1])
+            if hashlib.sha256(data).hexdigest() != row[0]:
+                raise ValueError("Artifact checksum mismatch")
+            if destination.exists() and hashlib.sha256(destination.read_bytes()).hexdigest() == row[0]:
+                return True
+            destination.parent.mkdir(parents=True,exist_ok=True)
+            fd, temporary = tempfile.mkstemp(dir=destination.parent,prefix=".restore-")
+            try:
+                with os.fdopen(fd,"wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary,destination)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+            return True
+
 
     def restore_owned_artifacts(self,user_id,prefix="datasets/"):
         if not self.is_postgres:

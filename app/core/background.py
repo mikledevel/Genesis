@@ -13,6 +13,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 _tasks = []
+_executions = set()
 _stopping = threading.Event()
 
 
@@ -46,6 +47,9 @@ def execute_job(db,job):
                 if _stopping.is_set() or time.monotonic()-started > 600 or not current or current["status"] == "cancelled":
                     raise TimeoutError("Job cancelled or exceeded the execution timeout")
                 time.sleep(0.5)
+            saved = db.get_job(job["user_id"],job["id"])
+            if saved and saved["status"] in ("succeeded","failed","cancelled"):
+                return
             output.seek(0,2)
             output.seek(max(0,output.tell()-1_000_000))
             result = None
@@ -55,7 +59,7 @@ def execute_job(db,job):
             if process.returncode != 0 or result is None:
                 raise RuntimeError("The worker could not finish this job")
             db.finish_job(job["id"], result=result,
-                          error="The operation did not succeed" if result.get("success") is False else None,
+                          error=(result.get("message") or "The operation did not succeed") if result.get("success") is False else None,
                           attempt=job.get("attempt"))
         except BaseException as error:
             if process.poll() is None:
@@ -134,7 +138,10 @@ async def _loop(kind):
             if kind == "job":
                 job = await asyncio.to_thread(db.claim_job)
                 if job:
-                    await asyncio.to_thread(execute_job,db,job)
+                    execution = asyncio.create_task(asyncio.to_thread(execute_job,db,job))
+                    _executions.add(execution)
+                    execution.add_done_callback(_executions.discard)
+                    await asyncio.shield(execution)
             elif kind == "incoming":
                 event = await asyncio.to_thread(db.claim_incoming)
                 if event:
@@ -176,3 +183,6 @@ async def stop_workers():
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks,return_exceptions=True)
+    if _executions:
+        await asyncio.gather(*list(_executions),return_exceptions=True)
+    _stopping.clear()

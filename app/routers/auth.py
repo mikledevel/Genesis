@@ -21,6 +21,14 @@ def _billing_storage_ready() -> bool:
     # Render's free filesystem is ephemeral: never sell subscriptions against it.
     return bool(settings.database_url) or not os.environ.get("RENDER_EXTERNAL_URL")
 
+def _email_delivery_status():
+    from app.core.email_sender import email_provider
+    provider=email_provider()
+    if not settings.debug and (provider=='dev' or not (settings.public_base_url or '').startswith('https://')):
+        raise HTTPException(status_code=503,detail='Email verification is unavailable. The site owner must configure email delivery and the public HTTPS address.')
+    return 'development_only' if provider=='dev' else 'queued'
+
+
 class ProfileUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=100)
@@ -65,6 +73,7 @@ def change_account_password(req: PasswordChange, user_id: str = Depends(get_curr
 def auth_register(req: RegisterRequest, request: Request):
     if settings.genesis_pilot_enabled:
         raise HTTPException(status_code=403, detail="This staging pilot uses pre-provisioned accounts.")
+    delivery_status=_email_delivery_status()
     from app.db.database import GenesisDB
     from app.core.email_sender import send_verification_email
     from app.core import antibot
@@ -86,7 +95,7 @@ def auth_register(req: RegisterRequest, request: Request):
     token = create_token(user["id"])
     verify_token = db.create_auth_token(user["id"], "verify_email", ttl_seconds=86400)
     send_verification_email(user["email"], verify_token)
-    return {"token": token, "user": user}
+    return {"token": token, "user": user, "email_delivery":{"status":delivery_status}}
 
 @router.post("/api/auth/login")
 def auth_login(req: LoginRequest):
@@ -156,10 +165,11 @@ def resend_verification_email(user_id: str = Depends(get_current_user_id)):
     db = GenesisDB()
     if db.is_email_verified(user_id):
         return {"status": "already_verified"}
+    delivery_status=_email_delivery_status()
     user = db.get_user_by_id(user_id)
     verify_token = db.create_auth_token(user_id, "verify_email", ttl_seconds=86400)
     send_verification_email(user["email"], verify_token)
-    return {"status": "sent"}
+    return {"status": delivery_status}
 
 @router.post("/api/auth/verify-email/confirm")
 def confirm_verification_email(data: dict, authorization: Optional[str] = Header(None)):
