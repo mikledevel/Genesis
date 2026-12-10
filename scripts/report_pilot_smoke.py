@@ -31,6 +31,7 @@ def check(base_url, credentials, checkpoint, verify_only=False):
                 rows.append(f'{date(2025,1,1)+timedelta(days=index)},{value:.4f}')
             upload=client.post('/api/agent/upload',files={'file':('synthetic-report.csv','\n'.join(rows).encode(),'text/csv')})
             assert upload.status_code==200, 'Synthetic upload failed'
+            state['dataset_id']=upload.json()['dataset_id']
             payload={'dataset_id':upload.json()['dataset_id'],'date_column':'date','target_column':'sales','horizon':14,'agg':'sum'}
             preview=client.post('/api/forecasts/preview',json=payload)
             assert preview.status_code==200 and preview.json()['eligible'] and preview.json()['can_run'], 'Preview failed'
