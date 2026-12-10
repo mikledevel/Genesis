@@ -12,6 +12,23 @@ def language(text):
     return "ru" if re.search(r"[а-яё]", text, re.I) else "en"
 
 
+def result_language(text, fallback):
+    if re.search(r"\b(?:in english|english please|по[- ]английски|на английском)\b", text, re.I):
+        return "en"
+    if re.search(r"\b(?:in russian|russian please|по[- ]русски|на русском)\b", text, re.I):
+        return "ru"
+    return fallback
+
+
+def references_result(text):
+    # Короткое продолжение относится к сохранённому результату, а не к новому расчёту.
+    return bool(re.search(r"результ|статус|готов|что получилось|result|status|ready|forecast|прогноз|"
+                          r"\b(?:is it done|is it finished|show (?:it|that|the report) again|open (?:it|the report) again)\b|"
+                          r"(?:покажи|открой|показать|открыть)\s+(?:(?:его|это|отч[её]т)\s+)?(?:ещ[её]|снова)|"
+                          r"\b(?:in english|english please|по[- ]английски|на английском|in russian|russian please|по[- ]русски|на русском)\b",
+                          text, re.I))
+
+
 def load_state(db, owner, cid):
     # Не используем глобальную память пользователя или историю другого чата.
     if db.get_chat_owner(cid) != owner:

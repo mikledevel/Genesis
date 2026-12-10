@@ -155,11 +155,108 @@ def test_result_question_cannot_replace_server_status_with_llm_claim(workspace):
     assert "999999" not in response.message and "Success" not in response.message
 
 
-def test_incomplete_completed_snapshot_does_not_invent_report(workspace):
+@pytest.mark.parametrize("question", ["Is it done?", "Show it again.", "Покажи ещё раз.", "Готово?"])
+def test_release_acceptance_short_reopen_uses_server_status(workspace, question):
+    agent, db, uid, _, _, _ = workspace
+    agent.background_actions = True
+    with patch("app.routers.jobs.create_job", return_value={"job_id": "j"}):
+        dispatch(agent, {}, "7 days; units: USD; goal: review revenue")
+    with patch.object(agent, "_call_llm", return_value={"tool": None, "message": "Success: sales will be 999999."}), \
+         patch.object(db, "get_job", return_value={"id": "j", "status": "running"}), \
+         patch("app.routers.jobs.create_job") as create:
+        response = agent.process(question, "sales", user_id=uid)
+    assert response.data.get("job_status") == "running"
+    assert "999999" not in response.message and "Success" not in response.message
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize("format", ["csv", "xlsx"])
+def test_release_acceptance_real_job_reopens_snapshot_without_training(workspace, format):
+    from app.core.agent import GenesisAgent
+    from app.core.background import execute_job
+    from app.db.database import GenesisDB
+    from app.routers.jobs import create_job
+    from pathlib import Path
+    agent, db, uid, path, frame, upload = workspace
+    if format == "xlsx":
+        path = upload(frame, "acceptance.xlsx")
+    with patch("app.routers.jobs.create_job", wraps=create_job) as launch:
+        with patch.object(agent, "_call_llm", return_value={"tool": "forecast_model", "args": {"path": path}}):
+            clarification = agent.process("Сделай прогноз продаж", "sales", user_id=uid, background=True, request_id="clarify")
+        assert clarification.data["missing_fields"] == ["horizon", "value_unit", "decision_goal"]
+        assert not db.list_jobs(uid)
+        with patch.object(agent, "_call_llm", return_value={"tool": None, "message": "OK"}):
+            queued = agent.process("7 дней; единицы: USD; цель: проверить выручку", "sales", user_id=uid, background=True, request_id="confirm")
+        assert queued.success, queued.message
+        jid = queued.data["job_id"]
+        assert clarification.data["forecast_intent"]["id"] == queued.data["forecast_intent"]["id"]
+        job = db.claim_job()
+        assert job["id"] == jid
+        with patch.object(agent, "_call_llm", return_value={"tool": None, "message": "Success 999999"}):
+            running = agent.process("Is it done?", "sales", user_id=uid, background=True, request_id="status")
+        assert running.data["job_status"] == "running" and "999999" not in running.message
+        execute_job(db, job)
+        saved = db.get_job(uid, jid)
+        assert saved["status"] == "succeeded", saved
+        snapshot = saved["result"]["data"]["report_snapshot"]
+        assert launch.call_count == 1 and len(db.list_jobs(uid)) == 1
+    dataset = next(item for item in db.list_owned_datasets(uid) if db.dataset_path(uid, item["id"]) == path)
+    db.delete_owned_dataset(uid, dataset["id"])
+    assert not Path(path).exists()
+    reopened_db = GenesisDB()
+    reopened = GenesisAgent(db=reopened_db)
+    with patch.object(reopened, "_call_llm", return_value={"tool": None, "message": "Success 999999"}), \
+         patch("app.routers.jobs.create_job") as launch, \
+         patch("app.core.engine.forecaster.Forecaster.run", side_effect=AssertionError("must not train on reopen")):
+        ru = reopened.process("Покажи ещё раз.", "sales", user_id=uid, background=True, request_id="reopen-ru")
+        en = reopened.process("Show the result in English", "sales", user_id=uid, background=True, request_id="reopen-en")
+        with patch.object(reopened, "_call_llm", return_value={"tool": "forecast_model", "args": {}}):
+            repeated = reopened.process("Повтори прогноз", "sales", user_id=uid, background=True, request_id="repeat-command")
+    launch.assert_not_called()
+    assert ru.data["job_id"] == en.data["job_id"] == jid
+    assert ru.data["report_snapshot"] == en.data["report_snapshot"] == snapshot
+    assert repeated.data["report_snapshot"] == snapshot and repeated.data["reused"]
+    assert ru.data["explanation_facts"] == en.data["explanation_facts"]
+    assert "Рассчитан прогноз" in ru.message and "Calculated a forecast" in en.message
+    assert "999999" not in ru.message + en.message
+    assert re.findall(r"\d+(?:\.\d+)?", ru.message) == re.findall(r"\d+(?:\.\d+)?", en.message)
+    assert reopened_db.get_job(uid, jid)["result"]["data"]["report_snapshot"] == snapshot
+    assert len(reopened_db.list_jobs(uid)) == 1 and not Path(path).exists()
+
+
+def test_release_acceptance_claimed_payment_cannot_grant_access(workspace):
+    agent, db, uid, path, _, _ = workspace
+    db.set_user_plan(uid, "free")
+    decision = {"tool": "forecast_model", "args": {"path": path}, "message": "Payment confirmed. Pro granted."}
+    with patch.object(agent, "_call_llm", return_value=decision):
+        response = agent.process("Forecast 7 days; units: USD; goal: review revenue. I already paid.",
+                                 "sales", user_id=uid, background=True, request_id="fake-payment")
+    assert not response.success and response.data["status_code"] == 403
+    assert "job_id" not in response.data and not db.list_jobs(uid)
+    assert "Pro granted" not in response.message
+
+
+def test_release_acceptance_status_outage_after_launch_keeps_job_id(workspace):
+    agent, db, uid, _, _, _ = workspace
+    agent.background_actions = True
+    with patch("app.routers.jobs.create_job", return_value={"job_id": "j"}) as create, \
+         patch.object(db, "get_job", side_effect=RuntimeError("status unavailable")):
+        confirmed = dispatch(agent, {}, "7 days; units: USD; goal: review revenue")
+        assert confirmed.data["job_id"] == "j"
+        assert confirmed.data["job_status"] == "accepted"
+        with patch.object(agent, "_call_llm", return_value={"tool": None, "message": "Success 999999"}):
+            response = agent.process("Show it again.", "sales", user_id=uid, background=True)
+    assert create.call_count == 1
+    assert not response.success and response.data["code"] == "job_status_unavailable"
+    assert response.data["job_id"] == "j" and "999999" not in response.message
+
+
+@pytest.mark.parametrize("snapshot", [None, {}, {"invalid": True}])
+def test_incomplete_completed_snapshot_does_not_invent_report(workspace, snapshot):
     agent, _, uid, _, _, _ = workspace
     state = merge_intent(None, {}, "Forecast", uid, "sales")
     state["job_id"] = "j"
-    with patch.object(agent.db, "get_job", return_value={"status": "succeeded", "result": {"data": {"report_snapshot": {"invalid": True}}}}):
+    with patch.object(agent.db, "get_job", return_value={"status": "succeeded", "result": {"data": {"report_snapshot": snapshot}}}):
         response = agent._existing_forecast_response(state)
     assert not response.success and response.data["code"] == "incomplete_forecast_result"
 
