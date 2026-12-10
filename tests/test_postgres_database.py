@@ -349,3 +349,35 @@ def test_report_payment_is_atomic_and_snapshot_survives_new_repository(pg):
     other=ReportQuotes(GenesisDB(database_url=pg.database_url),uid)
     assert other.get(q['id'])['report_snapshot']==snapshot and other.list()[0]['report_available']
     assert pg.get_user_plan(uid)=='free' and pg.get_balance(uid)==0
+
+
+def test_report_quote_binds_one_job_and_source_cannot_resurrect(pg,tmp_path,monkeypatch):
+    from app.core.report_quotes import ReportQuotes
+    from app.core.chat_uploads import user_dir
+    monkeypatch.chdir(tmp_path)
+    uid=user(pg);pg.mark_email_verified(uid)
+    path=user_dir(uid)/'12345678_sales.csv';path.parent.mkdir(parents=True)
+    path.write_text('date,sales\n2026-01-01,10\n2026-01-02,12')
+    dataset=pg.register_dataset(uid,str(path),path.stat().st_size);pg.persist_artifact(path,uid)
+    store=ReportQuotes(pg,uid);q=store.issue('test-operator','Test fixture: single report',9900,'usd')
+    with store.document.transaction() as document:document['quotes'][q['id']]['status']='paid'
+    payload={'path':pg.dataset_path(uid,dataset),'target_column':'sales','date_column':'date','horizon':1,'_report_quote_id':q['id']}
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        jobs=list(workers.map(lambda i:pg.enqueue_job(uid,'forecast',payload,'quote-attempt-'+str(i),request_hash='same-request',report_quote_id=q['id']),range(8)))
+    assert len(set(jobs))==1 and len(pg.list_jobs(uid))==1
+    assert store.get(q['id'])['job_id']==jobs[0]
+    with pytest.raises(ValueError,match='active job'):pg.delete_owned_dataset(uid,dataset)
+    claimed=pg.claim_job();pg.finish_job(claimed['id'],result={'legacy':True},attempt=claimed['attempt'])
+    assert pg.delete_owned_dataset(uid,dataset)['retained_jobs']==1
+    assert not path.exists() and not pg.restore_artifact(path)
+    assert GenesisDB(database_url=pg.database_url).dataset_path(uid,dataset) is None
+    assert not GenesisDB(database_url=pg.database_url).restore_artifact(path)
+    assert pg.get_job(uid,jobs[0])['status']=='succeeded'
+
+
+def test_job_quota_retry_is_atomic_across_repositories(pg):
+    uid=user(pg)
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        outcomes=list(workers.map(lambda _:GenesisDB(database_url=pg.database_url).claim_monthly_use(uid,'server_job',1,operation_id='one-stable-job'),range(8)))
+    assert all(outcomes) and pg.count_feature_use_this_month(uid,'server_job')==1
+    assert not pg.claim_monthly_use(uid,'server_job',1,operation_id='another-job')

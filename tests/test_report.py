@@ -36,7 +36,7 @@ def test_report_has_every_section_and_no_external_resources():
 def test_noise_is_reported_as_low_reliability_in_plain_words():
     res = build_forecast_report(_series("noise"), horizon=14)
     assert res["summary"]["trust"] == "low"
-    assert "Low reliability" in res["html"] and "Do not rely on the numbers below" in res["html"]
+    assert "Low reliability" in res["html"] and "Do not use this estimate automatically" in res["html"]
 
 
 def test_coverage_is_reported_as_measured_not_promised():
@@ -76,8 +76,8 @@ def test_explicit_columns_win_and_unknown_ones_fail_clearly():
 
 
 def test_too_short_series_is_a_clear_error_not_a_crash():
-    with pytest.raises(ValueError, match="only"):
-        build_forecast_report(_series(n=15), horizon=14)
+    with pytest.raises(ValueError, match="needs at least"):
+        build_forecast_report(_series(n=15), horizon=2)
 
 
 def test_bad_language_is_rejected():
@@ -85,13 +85,37 @@ def test_bad_language_is_rejected():
         build_forecast_report(_series(), lang="xx")
 
 
+def test_saved_result_explanation_is_shared_escaped_and_preserves_legacy_imputation():
+    from app.core.report import render_forecast_result
+    from app.core.forecast_explanation import explain_forecast
+    import html
+    dates = pd.date_range("2025-01-01", periods=30)
+    out = {"target": "sales", "date_col": "date", "horizon": 2,
+           "metrics": {"horizon": 2, "n_points": 30, "n_origins": 6, "mae_test": 8,
+                       "baseline_mae_test": 2, "improvement_vs_best_simple_pct": -300, "trust": {"level": "medium"}},
+           "info": {"freq": "D", "n": 30, "gaps": 1},
+           "history": pd.Series(range(30), index=dates),
+           "forecast": pd.DataFrame({"date": pd.date_range("2025-02-01", periods=2), "forecast": [20., 21.], "lower": [18., 19.], "upper": [22., 23.]}),
+           "display_context": {"value_unit": "USD", "decision_goal": "review <budget>"}}
+    for language in ("ru", "en"):
+        legacy = render_forecast_result(out, lang=language)["html"]
+        message, _ = explain_forecast(out, out["display_context"], language)
+        assert all(html.escape(paragraph, quote=True) in legacy for paragraph in message.split("\n\n"))
+        assert "<budget>" not in legacy and "&lt;budget&gt;" in legacy
+        assert ("linear interpolation" if language == "en" else "линейной интерполяцией") in legacy
+        out["info"]["imputation_method"] = "forward_fill"
+        current = render_forecast_result(out, lang=language)["html"]
+        assert ("previous observation" if language == "en" else "предыдущим наблюдением") in current
+        out["info"].pop("imputation_method")
+
+
 def test_russian_report_has_no_english_notes_and_gaps_are_disclosed_in_both_languages():
     df = _series(col="revenue", date="order_date")
-    df = df.drop(df.index[60:75])                      # 15 missing days -> interpolated
+    df = df.drop(df.index[60:75])                      # Пропуски заполняются только из прошлого.
     ru = build_forecast_report(df, horizon=7, lang="ru")["html"]
     en = build_forecast_report(df, horizon=7, lang="en")["html"]
-    assert "выбрана автоматически" in ru and "chosen automatically" not in ru and "линейной интерполяцией" in ru
-    assert "linear interpolation" in en and "not real data" in en
+    assert "выбрана автоматически" in ru and "chosen automatically" not in ru and "предыдущим наблюдением" in ru
+    assert "previous observation" in en and "not real data" in en
     assert not re.search(r"[А-Яа-я]", re.sub(r"<style>.*?</style>", "", en, flags=re.S))      # English report: no Russian leaks
 
 

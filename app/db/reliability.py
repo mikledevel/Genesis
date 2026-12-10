@@ -79,10 +79,16 @@ class ReliabilityMixin:
             row = conn.execute("SELECT content FROM app_documents WHERE namespace=?", (namespace,)).fetchone()
         return json.loads(row[0]) if row else initial
 
-    def claim_monthly_use(self, user_id, feature, limit):
+    def claim_monthly_use(self, user_id, feature, limit, operation_id=None):
         from datetime import datetime, timezone
+        import hashlib
         month = datetime.now(timezone.utc).strftime("%Y-%m")
+        namespace = 'quota-job:'+hashlib.sha256(f'{user_id}:{feature}:{operation_id}'.encode()).hexdigest() if operation_id else None
         with self.write_transaction() as conn:
+            if self.is_postgres and namespace:
+                conn.execute("SELECT id FROM users WHERE id=? FOR UPDATE",(user_id,))
+            if namespace and conn.execute("SELECT 1 FROM app_documents WHERE namespace=?",(namespace,)).fetchone():
+                return True
             conn.execute("INSERT INTO monthly_counters(user_id,month,feature,used) "
                          "SELECT ?,?,?,COUNT(*) FROM feature_usage WHERE user_id=? AND feature=? AND created_at>=? "
                          "ON CONFLICT DO NOTHING", (user_id, month, feature, user_id, feature, month + "-01"))
@@ -90,6 +96,8 @@ class ReliabilityMixin:
                                    (user_id, month, feature, limit)).rowcount
             if changed:
                 conn.execute("INSERT INTO feature_usage(user_id,feature) VALUES (?,?)", (user_id, feature))
+                if namespace:
+                    conn.execute("INSERT INTO app_documents(namespace,content) VALUES (?,?)",(namespace,json.dumps({'month':month})))
             return bool(changed)
 
     def register_dataset(self, user_id, path, size_bytes):
@@ -180,3 +188,33 @@ class ReliabilityMixin:
         for reservation,amount in tokens:
             self.settle_tokens(reservation,amount)
         return len(ids)
+
+    def list_owned_datasets(self,user_id):
+        from pathlib import Path
+        with self._connect() as conn:
+            rows=conn.execute('SELECT id,path,size_bytes,created_at FROM owned_datasets WHERE user_id=? ORDER BY created_at DESC,id DESC',(user_id,)).fetchall()
+        return [{'id':r[0],'name':Path(r[1]).name,'size_bytes':r[2],'created_at':r[3]} for r in rows]
+
+    def delete_owned_dataset(self,user_id,dataset_id):
+        from pathlib import Path
+        from app.db.artifacts import artifact_key
+        from app.core.paths import is_owned_path
+        with self.write_transaction() as conn:
+            if self.is_postgres:
+                conn.execute('SELECT id FROM users WHERE id=? FOR UPDATE',(user_id,))
+            row=conn.execute('SELECT path FROM owned_datasets WHERE id=? AND user_id=?',(dataset_id,user_id)).fetchone()
+            if not row:
+                raise KeyError('Dataset not found')
+            path=row[0]
+            if not is_owned_path(path,user_id):
+                raise KeyError('Dataset not found')
+            key=artifact_key(path)
+            jobs=conn.execute('SELECT status,payload_json FROM background_jobs WHERE user_id=?',(user_id,)).fetchall()
+            related=[status for status,payload in jobs if (lambda p: any(Path(p.get(key,'')).resolve()==Path(path).resolve() for key in ('path','dataset_path') if p.get(key)))(json.loads(payload))]
+            if any(status in ('pending','running') for status in related):
+                raise ValueError('This table is used by an active job. Wait for completion or cancel it first.')
+            conn.execute('INSERT INTO app_documents(namespace,content) VALUES (?,?) ON CONFLICT DO NOTHING',('deleted-source:'+key,json.dumps({'dataset_id':dataset_id,'deleted_at':int(time.time())})))
+            conn.execute('DELETE FROM artifact_files WHERE path=? AND user_id=?',(key,user_id))
+            conn.execute('DELETE FROM owned_datasets WHERE id=? AND user_id=?',(dataset_id,user_id))
+            Path(path).unlink(missing_ok=True)
+        return {'status':'deleted','retained_jobs':len(related),'retention':'Saved reports and models remain available and may contain historical values. The source cannot be used for new jobs.'}

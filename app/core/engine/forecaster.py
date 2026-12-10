@@ -79,7 +79,7 @@ def infer_freq(index: "pd.DatetimeIndex") -> Tuple[str, List[str]]:
 
 
 def prepare_series(df: "pd.DataFrame", date_col: str, target: str, agg: str = "sum"):
-    """-> (series on a regular DatetimeIndex, info). Duplicate dates are aggregated, gaps are interpolated."""
+    """-> (series on a regular DatetimeIndex, info). Duplicate dates are aggregated; gaps use only earlier observed values."""
     d = df[[date_col, target]].copy()
     # DD.MM.YYYY vs MM/DD/YYYY is decided from the data. Without this, 05.03.2025 became 3 May and a 120-day
     # daily file turned into a 338-day series with 218 INVENTED (interpolated) points.
@@ -104,10 +104,14 @@ def prepare_series(df: "pd.DataFrame", date_col: str, target: str, agg: str = "s
     grid = grid.where(counts > 0)
     gaps = int(grid.isna().sum())
     if gaps:
-        grid = grid.interpolate("linear", limit_direction="both")
-        notes.append(f"{gaps} пропущенных периодов из {len(grid)} заполнены линейной интерполяцией.")
+        observed_mask = grid.notna().tolist()
+        grid = grid.ffill()
+        if grid.isna().any():
+            raise ValueError("The metric begins with missing values. Remove empty leading periods before forecasting.")
+        notes.append(f"{gaps} пропущенных периодов из {len(grid)} заполнены предыдущим наблюдением без использования будущих значений; отсутствующие цели исключены из проверки ошибок.")
     return grid.astype(float), {"freq": freq, "season": season_for(freq), "gaps": gaps, "duplicates": dup, "agg": agg,
                                 "zero_share": float((s.dropna() == 0).mean()),
+                                **({"observed_mask":observed_mask,"imputation_method":"forward_fill"} if gaps else {}),
                                 "notes": notes, "n": int(len(grid))}
 
 
@@ -245,10 +249,12 @@ def recursive_forecast(est, spec: _Spec, history: np.ndarray, last_date: "pd.Tim
     return np.asarray(out)
 
 
-def backtest(est, spec: _Spec, vals: np.ndarray, index: "pd.DatetimeIndex", start: int, end: int, H: int, max_origins: int = 60):
+def backtest(est, spec: _Spec, vals: np.ndarray, index: "pd.DatetimeIndex", start: int, end: int, H: int, max_origins: int = 60, observed_mask=None):
     """Rolling origins in [start, end-H]: forecast H steps from each, using only data before the origin.
     -> (errors[origins, H], predictions, actuals, seasonal-naive, last-value, moving-average and whole-history-mean baselines)."""
-    origins = list(range(start, end - H + 1))
+    origins = [origin for origin in range(start,end-H+1) if observed_mask is None or all(observed_mask[origin:origin+H])]
+    if not origins:
+        raise ValueError("Not enough observed target values for an honest forecast evaluation")
     if len(origins) > max_origins:
         origins = [origins[int(i)] for i in np.linspace(0, len(origins) - 1, max_origins)]
     errs, preds, acts, sn, lv, ma, mu = [], [], [], [], [], [], []
@@ -317,7 +323,12 @@ class Forecaster:
         st("prep", "active", "putting the series on a regular time grid")
         s, info = prepare_series(df, date_col, target, agg)
         vals, index, n, season, freq = s.to_numpy(), s.index, len(s), info["season"], info["freq"]
+        def checked_backtest(*args):
+            extra = {"observed_mask":info["observed_mask"]} if info.get("observed_mask") else {}
+            return backtest(*args,**extra)
         H = int(horizon) if horizon else (season if season > 1 else 12)
+        if horizon is not None and not 1 <= H <= max(1, n // 4):
+            raise ValueError(f"Requested horizon must be between 1 and {max(1,n//4)} periods")
         H = max(1, min(H, max(1, n // 4)))
         need = max(24, 2 * max(season, 3) + H)
         if n < need:
@@ -346,7 +357,7 @@ class Forecaster:
                 name = _name_of(kind, mode)
                 try:
                     est, spec = fit_candidate(kind, mode, vals, index, val_start, season, freq)
-                    errs, _p, acts_v, sn_v, lv_v, ma_v, mu_v = backtest(est, spec, vals, index, val_start, selection_end, H)
+                    errs, _p, acts_v, sn_v, lv_v, ma_v, mu_v = checked_backtest(est, spec, vals, index, val_start, selection_end, H)
                     mae = float(np.mean(np.abs(errs)))
                     scores[name] = round(mae, 4)
                     if kind == "naive":                        # the four simple methods share one backtest (they need no fitting)
@@ -375,12 +386,12 @@ class Forecaster:
 
         if interval_method == "split":
             calibration_est, calibration_spec = fit_candidate(kind, mode, vals, index, selection_end, season, freq)
-            val_errs = backtest(calibration_est, calibration_spec, vals, index, selection_end, train_end, H)[0]
+            val_errs = checked_backtest(calibration_est, calibration_spec, vals, index, selection_end, train_end, H)[0]
 
         # honest evaluation: fit on the training part only, forecast the holdout from rolling origins
         st("eval", "active", "scoring on the untouched holdout")
         est, spec = fit_candidate(kind, mode, vals, index, train_end, season, freq)
-        errs, preds, acts, sn, lv, ma, mu = backtest(est, spec, vals, index, train_end, n, H)
+        errs, preds, acts, sn, lv, ma, mu = checked_backtest(est, spec, vals, index, train_end, n, H)
         mae = float(np.mean(np.abs(errs))); rmse = float(np.sqrt(np.mean(errs ** 2)))
         denom = float(np.mean(np.abs(vals[spec.season_lag:train_end] - vals[:train_end - spec.season_lag]))) or 1e-9
         smape = float(np.mean(2 * np.abs(errs) / np.clip(np.abs(acts) + np.abs(preds), 1e-9, None)) * 100)
@@ -395,7 +406,8 @@ class Forecaster:
             "mae_test": round(mae, 4), "rmse_test": round(rmse, 4), "smape_test": round(smape, 2), "mase_test": round(mae / denom, 3),
             "baseline_mae_test": round(base_mae, 4), "naive_mae_test": round(naive_mae, 4), "ma_mae_test": round(ma_mae, 4), "mean_mae_test": round(mean_mae, 4),
             "improvement_vs_baseline_pct": round((1 - mae / base_mae) * 100, 1) if base_mae else 0.0,
-            "improvement_vs_best_simple_pct": round((1 - mae / best_simple) * 100, 1) if best_simple else 0.0,
+            "improvement_vs_best_simple_pct": round((1 - mae / best_simple) * 100, 1) if best_simple else None,
+            "comparison_vs_best_simple": "better" if mae < best_simple else "worse" if mae > best_simple else "equal",
             "coverage_80_test": round(coverage, 3) if coverage is not None else None,
             "horizon": H, "n_origins": int(errs.shape[0]), "n_points": n, "frequency": freq, "season": season,
             "cv_metric": "mae_backtest", "cv_mean": round(best_mae, 4) if best_mae is not None else None,
@@ -440,6 +452,8 @@ class Forecaster:
         concerns: List[Tuple[int, str]] = []
         warns: List[str] = []
         gain = metrics["improvement_vs_best_simple_pct"]
+        if gain is None:
+            gain = 0 if metrics.get("mae_test",0) == 0 else -100
         if info.get("zero_share", 0) >= .4:
             concerns.append((2, "В ряду много нулевых периодов. Для редких продаж нужна отдельная проверка; этот прогноз не является планом закупок."))
         simple = metrics["chosen"] in SIMPLE_MODELS
@@ -459,9 +473,10 @@ class Forecaster:
         if n < max(50, 4 * season):
             concerns.append((1, f"Ряд короткий ({n} точек, сезон {season}): закономерности оценены по нескольким циклам, прогноз неустойчив."))
         if info["gaps"] / max(n, 1) > 0.05:
-            concerns.append((1, f"Много пропусков ({info['gaps']} из {n}) - они заполнены интерполяцией."))
+            method = "предыдущим наблюдением" if info.get("imputation_method") == "forward_fill" else "интерполяцией"
+            concerns.append((1, f"Много пропусков ({info['gaps']} из {n}) - они заполнены {method}."))
         if metrics["n_origins"] < 5:
-            concerns.append((1, f"Для проверки доступно всего {metrics['n_origins']} независимых прогнозов - оценка неустойчива."))
+            concerns.append((1, f"Для проверки доступно всего {metrics['n_origins']} проверочных прогнозов - оценка неустойчива."))
         cov = metrics.get("coverage_80_test")
         if cov is not None and not (0.6 <= cov <= 0.95):
             concerns.append((1, f"Интервал «80%» на новых данных покрыл {cov:.0%} значений - границы ненадёжны."))

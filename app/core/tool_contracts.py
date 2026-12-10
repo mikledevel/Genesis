@@ -30,6 +30,10 @@ class TrainArgs(DatasetArgs):
 
 
 class ForecastArgs(TrainArgs):
+    value_unit: StrictStr | None = Field(default=None, min_length=1, max_length=80)
+    decision_goal: StrictStr | None = Field(default=None, min_length=1, max_length=500)
+    metric_name: StrictStr | None = Field(default=None, min_length=1, max_length=200)
+    language: Literal["ru", "en"] | None = None
     date_column: StrictStr | None = Field(default=None, max_length=200)
     horizon: int | None = Field(default=None, ge=1, le=10000, strict=True)
     horizon_unit: Literal["step", "steps", "day", "days", "week", "weeks", "month", "months", "year", "years"] | None = None

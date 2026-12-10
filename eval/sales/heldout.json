@@ -1,0 +1,6 @@
+[
+  {"id":"ru-months","text":"На 2 месяца; единицы: тысячи рублей; решение: сверить бюджет отдела","horizon":2,"unit":"month","value_unit":"тысячи рублей","goal":"сверить бюджет отдела"},
+  {"id":"en-days","text":"Next 9 days; units: cartons; decision: review staffing","horizon":9,"unit":"day","value_unit":"cartons","goal":"review staffing"},
+  {"id":"ru-years","text":"на 1 год; единицы: заказы; цель: оценить годовой план","horizon":1,"unit":"year","value_unit":"заказы","goal":"оценить годовой план"},
+  {"id":"en-periods","text":"6 periods; units: litres; goal: review capacity","horizon":6,"unit":"step","value_unit":"litres","goal":"review capacity"}
+]

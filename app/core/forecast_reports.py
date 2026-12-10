@@ -48,6 +48,8 @@ class Snapshot(BaseModel):
     forecast: Forecast
     metrics: dict[str, Any]
     info: dict[str, Any]
+    display_context: dict[str, str] = Field(default_factory=dict)
+    parameters: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def complete(self):
@@ -64,7 +66,7 @@ class Snapshot(BaseModel):
         return self
 
 
-def create_snapshot(result, model_id, model_version, aggregation):
+def create_snapshot(result, model_id, model_version, aggregation, display_context=None):
     history, future = result["history"], result["forecast"]
     def dates(values):
         return [pd.Timestamp(d).isoformat() for d in values]
@@ -75,7 +77,9 @@ def create_snapshot(result, model_id, model_version, aggregation):
                           "history": {"dates": dates(history.index), "values": list(map(float, history.values))},
                           "future": {"dates": dates(future["date"]), "values": list(map(float, future["forecast"])),
                                      "lower": list(map(float, future["lower"])), "upper": list(map(float, future["upper"]))}},
-             "metrics": result["metrics"], "info": result["info"]}
+             "metrics": result["metrics"], "info": result["info"],
+             "display_context":{key:str(value) for key,value in (display_context or {}).items() if key in ("value_unit","decision_goal","language","metric_name")},
+             "parameters":{"date_column":result["date_col"],"target_column":result["target"],"horizon":len(future),"agg":aggregation}}
     return Snapshot.model_validate(value).model_dump(mode="json")
 
 
@@ -93,12 +97,20 @@ def render_snapshot(value, lang, output_format):
                          zip(future.dates, future.values, future.lower, future.upper))
         return "\ufeff" + output.getvalue()
     from app.core.report import render_forecast_result
-    result = {"target": forecast.target, "date_col": snapshot.date_column,
+    result = {"target": forecast.target, "date_col": snapshot.date_column,"display_context":snapshot.display_context,
               "horizon": len(future.dates), "metrics": snapshot.metrics, "info": snapshot.info,
               "history": pd.Series(forecast.history.values, index=pd.to_datetime(forecast.history.dates)),
               "forecast": pd.DataFrame({"date": pd.to_datetime(future.dates), "forecast": future.values,
                                         "lower": future.lower, "upper": future.upper})}
     provenance = (f"Модель: {snapshot.model_id}, версия {snapshot.model_version}." if lang == "ru" else
                   f"Model: {snapshot.model_id}, version {snapshot.model_version}.")
-    return render_forecast_result(result, lang=lang, agg=snapshot.aggregation, notes=[provenance],
+    labels = {"metric_name":"Метрика" if lang=="ru" else "Metric", "value_unit":"Единица" if lang=="ru" else "Unit", "decision_goal":"Задача" if lang=="ru" else "Decision"}
+    context_notes = [f"{labels[key]}: {value}" for key,value in snapshot.display_context.items() if key in labels]
+    return render_forecast_result(result, lang=lang, agg=snapshot.aggregation, notes=[provenance]+context_notes,
                                   generated_on=snapshot.generated_at.isoformat())["html"]
+
+
+def job_snapshot(job):
+    result=job.get('result')
+    data=result.get('data') if isinstance(result,dict) else None
+    return data.get('report_snapshot') if isinstance(data,dict) else None

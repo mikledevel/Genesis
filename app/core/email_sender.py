@@ -113,6 +113,9 @@ def deliver(to_email: str, subject: str, body_text: str, html: Optional[str] = N
     to_email, subject = _one_line(to_email, 254), _one_line(subject)
     provider = email_provider()
     if provider == "dev":
+        if not settings.debug:
+            log.error("Email delivery is not configured; no message was sent")
+            return False,"Email delivery is not configured"
         print(f"[email:DEV MODE - not actually sent, no RESEND_API_KEY / SMTP_HOST configured] "
               f"To: {to_email} | Subject: {subject}\n{body_text}\n")
         return True, "dev mode: printed to the server log, nothing was sent"

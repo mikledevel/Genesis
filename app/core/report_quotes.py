@@ -47,8 +47,10 @@ class ReportQuotes:
         return copy.deepcopy(quote)
 
     def list(self):
+        for quote in self.document.read()['quotes'].values():
+            self.reconcile_delivery(quote['id'])
         fields = ("id", "title", "amount_cents", "currency", "status", "created_at", "expires_at")
-        return [{**{name: q[name] for name in fields}, "report_available":q["status"] == "ready"}
+        return [{**{name: q[name] for name in fields}, "report_available":q["status"] == "ready", "job_id":q.get("job_id")}
                 for q in sorted(self.document.read()["quotes"].values(), key=lambda q:q["created_at"], reverse=True)]
 
     def issue(self, actor, title, amount_cents, currency, quote_id=None):
@@ -136,6 +138,20 @@ class ReportQuotes:
             q.update(status=status, session_id=_value(session,"id"), payment_intent=_stripe_id(_value(session,"payment_intent")), paid_at=int(time.time()))
             _audit(q,status,"stripe")
             return {"status":status,"quote_id":quote_id}
+
+    def reconcile_delivery(self, quote_id):
+        quote = self.get(quote_id)
+        if quote['status'] != 'paid' or not quote.get('job_id'):
+            return
+        job = self.db.get_job(self.user_id,quote['job_id'])
+        from app.core.forecast_reports import job_snapshot, Snapshot
+        snapshot = job_snapshot(job or {})
+        try:
+            Snapshot.model_validate(snapshot)
+        except (ValueError,TypeError):
+            return
+        if job and job['status'] == 'succeeded' and job['kind'] == 'forecast' and snapshot:
+            self.fulfill(quote_id,self.user_id,job['id'],snapshot)
 
     def fulfill(self, quote_id, actor, job_id, snapshot):
         from app.core.forecast_reports import Snapshot

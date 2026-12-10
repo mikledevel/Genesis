@@ -24,10 +24,18 @@ def main():
     quota_owner.set(user)
     with trace_scope("job:" + kind, user) as trace:
         trace["job_id"] = request["id"]
-        result = run_operation(kind, data, user)
+        from app.core.job_context import job_scope
+        quote_id = data.pop("_report_quote_id", None)
+        with job_scope(request["id"],user,quote_id):
+            result = run_operation(kind, data, user)
         if result.get("success") is False:
             trace["status"] = "rejected"
         result["trace_id"] = trace["id"]
+    saved = GenesisDB().finish_job(request["id"],result=result,
+        error=(result.get("message") or "The operation did not succeed") if result.get("success") is False else None,attempt=request.get("attempt"))
+    if saved and quote_id and result.get("success") is not False:
+        from app.core.report_quotes import ReportQuotes
+        ReportQuotes(GenesisDB(),user).reconcile_delivery(quote_id)
     print("GENESIS_JOB_RESULT:" + json.dumps(result,default=str))
 
 
@@ -55,7 +63,7 @@ def run_operation(kind, data, user):
         agent.current_dataset = data["path"] if kind in {"code_generate", "model_create"} else None
         tool = {"train": "train_model", "forecast": "forecast_model", "code_generate": "generate_code", "model_create": "create_model"}[kind]
         args = {k: v for k, v in data.items() if kind != "code_generate" or k != "path"}
-        response = agent._dispatch_tool(tool, args, data.get("description", ""), "job", None, False, {})
+        response = agent._do_forecast("",args) if kind == "forecast" else agent._dispatch_tool(tool, args, data.get("description", ""), "job", None, False, {})
         result = {"success": response.success, "message": response.message, "data": response.data}
     else:
         raise ValueError("Unsupported job kind")

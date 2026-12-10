@@ -12,8 +12,9 @@ w.GenesisJobs = {attach: (box, id) => attached.push(id)};
 w.apiFetch = async (url, options = {}) => {
   requests.push([url, options]);
   const data = url.endsWith('/upload') ? {dataset_id:'a'.repeat(32), rows:200, columns:['date','sales'], n_columns:2} :
-    url.endsWith('/preview') ? {points:200, frequency:'D', gaps:0, duplicates:0, eligible:true, can_run:mode==='paid', warnings:[]} :
+    url.endsWith('/preview') ? {points:200, frequency:'D', gaps:0, duplicates:0, eligible:true, can_run:['paid','oneoff','lost'].includes(mode), warnings:[], report_quotes:mode==='oneoff'?[{id:'agreed-one',title:'Agreed one-off'}]:[]} :
     url.endsWith('/jobs') && options.method === 'POST' ? {job_id:'job-one'} : {jobs:[]};
+  if(url.endsWith('/jobs') && options.method==='POST' && mode==='lost'){mode='recovered';throw new Error('Connection lost after submission');}
   return {ok:true, json:async()=>data};
 };
 w.eval(fs.readFileSync(path.join(__dirname,'../../static/reports.js'),'utf8'));
@@ -47,6 +48,32 @@ const findButton = label => [...w.document.querySelectorAll('button')].find(butt
   findButton('Русский').click();
   assert(w.document.body.textContent.includes('Прогнозный отчёт'));
   assert(findButton('Мои отчёты'));
+  w.currentUser={id:'oneoff-customer'};w.GenesisReports.open();findButton('English').click();
+  mode='oneoff';
+  const oneoffFile=w.document.querySelector('input[type=file]');Object.defineProperty(oneoffFile,'files',{value:[new w.File(['x'],'sales.csv')]});await oneoffFile.onchange();
+  let fields=w.document.querySelectorAll('select');fields[0].value='date';fields[1].value='sales';await findButton('Check data').onclick();
+  await findButton('Confirm and build report').onclick();
+  const submitted=requests.filter(([url,o])=>url.endsWith('/jobs') && o.method==='POST').at(-1);
+  assert(JSON.parse(submitted[1].body).report_quote_id==='agreed-one','one-off entitlement must be sent to the server');
+  w.currentUser={id:'retry-customer'};w.GenesisReports.open();mode='lost';
+  const retryFile=w.document.querySelector('input[type=file]');Object.defineProperty(retryFile,'files',{value:[new w.File(['x'],'sales.csv')]});await retryFile.onchange();
+  fields=w.document.querySelectorAll('select');fields[0].value='date';fields[1].value='sales';await findButton('Check data').onclick();await findButton('Confirm and build report').onclick();
+  const lost=requests.filter(([url,o])=>url.endsWith('/jobs') && o.method==='POST').at(-1);
+  w.document.body.replaceChildren();w.eval(fs.readFileSync(path.join(__dirname,'../../static/reports.js'),'utf8'));w.GenesisReports.open();
+  assert(findButton('Recover submitted forecast'),'reload must retain an unconfirmed submission');
+  await findButton('Recover submitted forecast').onclick();
+  const recovered=requests.filter(([url,o])=>url.endsWith('/jobs') && o.method==='POST').at(-1);
+  assert(lost[1].headers['Idempotency-Key']===recovered[1].headers['Idempotency-Key']);assert(lost[1].body===recovered[1].body);
+  const originalFetch=w.apiFetch;let releaseSlow;
+  w.currentUser={id:'slow-owner'};w.GenesisReports.open();
+  w.apiFetch=async(url,o)=>url.endsWith('/upload')?{ok:true,json:()=>new Promise(resolve=>{releaseSlow=()=>resolve({dataset_id:'c'.repeat(32),rows:200,columns:['date','sales'],n_columns:2});})}:originalFetch(url,o);
+  const slowInput=w.document.querySelector('input[type=file]');Object.defineProperty(slowInput,'files',{value:[new w.File(['x'],'slow.csv')]});const slowUpload=slowInput.onchange();await tick();
+  w.currentUser={id:'fast-owner'};w.GenesisReports.open();w.apiFetch=originalFetch;mode='paid';
+  const fastInput=w.document.querySelector('input[type=file]');Object.defineProperty(fastInput,'files',{value:[new w.File(['x'],'fast.csv')]});await fastInput.onchange();
+  releaseSlow();await slowUpload;
+  fields=w.document.querySelectorAll('select');assert(fields.length>=2,'another account must not inherit an in-flight upload lock');fields[0].value='date';fields[1].value='sales';await findButton('Check data').onclick();
+  const latestPreview=requests.filter(([url])=>url.endsWith('/preview')).at(-1);
+  assert(JSON.parse(latestPreview[1].body).dataset_id==='a'.repeat(32),'late response from another account must not replace the current dataset');
   console.log('ALL REPORT UI CHECKS PASSED');
   dom.window.close();
 })().catch(error=>{console.error(error);process.exitCode=1;dom.window.close();});

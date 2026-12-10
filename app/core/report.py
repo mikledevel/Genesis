@@ -32,9 +32,9 @@ _T = {
         "periods": "periods", "history": "History used", "points": "data points", "verdict": "How much to trust this",
         "level": {"high": "High reliability", "medium": "Medium reliability", "low": "Low reliability"},
         "sentence": {
-            "high": "On data the model never saw, it clearly beat the simple baselines. You can plan with this forecast, within the stated range.",
-            "medium": "The model beat the simple baselines, but only modestly or with limited history. Use it as guidance, not as a precise figure.",
-            "low": "The model did not clearly beat the simplest forecasts, or the series has no predictable pattern. Do not rely on the numbers below.",
+            "high": "The historical checks were favorable. Review the measured errors and your business constraints before using this estimate; future accuracy is not guaranteed.",
+            "medium": "Reliability is limited. Review the measured errors and caveats before using this estimate for a decision.",
+            "low": "Reliability is low or unverified. Do not use this estimate automatically for a decision.",
         },
         "same": "This forecast is essentially a simple rule ({m}): the model found nothing reliably better. It is a sensible baseline, not an insight. Use it as guidance only.",
         "forecast": "Forecast", "date": "Date", "value": "Forecast", "low_c": "Range from", "high_c": "Range to",
@@ -57,9 +57,9 @@ _T = {
         "periods": "периодов", "history": "Использована история", "points": "точек данных", "verdict": "Насколько этому можно верить",
         "level": {"high": "Высокая надёжность", "medium": "Средняя надёжность", "low": "Низкая надёжность"},
         "sentence": {
-            "high": "На данных, которых модель не видела, она заметно обошла простые методы. Прогнозом можно пользоваться при планировании в пределах указанного диапазона.",
-            "medium": "Модель обошла простые методы, но ненамного или на небольшой истории. Используйте прогноз как ориентир, а не как точную цифру.",
-            "low": "Модель не обошла простейшие прогнозы или в ряде нет предсказуемых закономерностей. Не опирайтесь на цифры ниже.",
+            "high": "Проверка на прошлых периодах дала благоприятный результат. Перед применением изучите ошибки и ограничения вашей задачи; точность в будущем не гарантирована.",
+            "medium": "Надёжность ограничена. Перед решением изучите ошибки и оговорки к этой оценке.",
+            "low": "Надёжность низкая или не подтверждена. Не применяйте эту оценку для автоматического решения.",
         },
         "same": "Этот прогноз по сути простое правило ({m}): модель не нашла ничего надёжно лучше. Это разумная опорная оценка, а не открытие. Используйте только как ориентир.",
         "forecast": "Прогноз", "date": "Дата", "value": "Прогноз", "low_c": "Диапазон от", "high_c": "Диапазон до",
@@ -92,7 +92,10 @@ def verdict_sentence(level: str, improvement_pct: Optional[float], lang: str = "
     described as having beaten the simple methods (unless the level is already 'low', whose text covers it)."""
     t = _T[lang]
     simple_chosen = chosen in _SIMPLE_LABEL_KEY
-    if level != "low" and (simple_chosen or (improvement_pct is not None and improvement_pct < 1.0)):
+    if level != "low" and not simple_chosen and improvement_pct is not None and improvement_pct < 1.0:
+        return ("Преимущество перед проверенными простыми методами не подтверждено." if lang == "ru" else
+                "An advantage over the tested simple methods is not demonstrated.")
+    if level != "low" and simple_chosen:
         label = t[_SIMPLE_LABEL_KEY.get(chosen, "seasonal")].lower()
         return t["same"].format(m=label)
     return t["sentence"][level]
@@ -224,6 +227,9 @@ def render_forecast_result(out, client="", title="", lang="en", agg="sum", notes
         raise ValueError("lang must be en or ru")
     t = _T[lang]
     target, date_col = out["target"], out["date_col"]
+    from app.core.forecast_explanation import explain_forecast
+    explanation, facts = explain_forecast(out, out.get("display_context"), lang)
+    explanation_html = "".join(f"<p>{_e(paragraph)}</p>" for paragraph in explanation.split("\n\n"))
     guess_notes = list(notes)
     m, fc, hist, info = out["metrics"], out["forecast"].copy(), out["history"], out["info"]
     trust = m.get("trust") or {}
@@ -233,11 +239,19 @@ def render_forecast_result(out, client="", title="", lang="en", agg="sum", notes
 
     imp = m.get("improvement_vs_best_simple_pct")
     evidence: List[str] = []
-    if imp is not None:
-        evidence.append((t["better"] if imp >= 0 else t["worse"]).format(p=abs(imp)))
+    comparison = facts["comparison"]
+    if comparison == "better":
+        evidence.append("Ошибка меньше, чем у лучшего проверенного простого метода." if lang == "ru" else "The error is lower than for the best tested simple method.")
+    elif comparison == "worse":
+        evidence.append("Ошибка больше, чем у лучшего проверенного простого метода." if lang == "ru" else "The error is higher than for the best tested simple method.")
+    elif comparison == "equal":
+        evidence.append("Ошибка равна ошибке лучшего проверенного простого метода." if lang == "ru" else "The error equals that of the best tested simple method.")
     cov = m.get("coverage_80_test")
     if cov is not None:
-        evidence.append((t["cov_close"] if cov >= 0.75 else t["cov_low"]).format(c=cov))
+        evidence.append((f"Для диапазона с заявленным уровнем 80% фактическое попадание на проверке составило {cov:.0%}. Будущее попадание не гарантировано." if lang == "ru" else
+                         f"For the range labelled 80%, actual coverage on checked periods was {cov:.0%}. Future coverage is not guaranteed."))
+        if cov < .75:
+            evidence.append(t["cov_low"].format(c=cov))
 
     rows = [(t["model"], m.get("mae_test")), (t["seasonal"], m.get("baseline_mae_test")), (t["last"], m.get("naive_mae_test")),
             (t["mavg"], m.get("ma_mae_test")), (t["mean"], m.get("mean_mae_test"))]
@@ -247,8 +261,12 @@ def render_forecast_result(out, client="", title="", lang="en", agg="sum", notes
         for r in fc.itertuples())
     notes = list(guess_notes)
     if info.get("gaps"):
-        notes.append(f"{info['gaps']} пропущенных периодов заполнены линейной интерполяцией (это не реальные данные)." if lang == "ru"
-                     else f"{info['gaps']} missing periods were filled by linear interpolation (they are not real data).")
+        if info.get("imputation_method") == "forward_fill":
+            notes.append(f"{info['gaps']} пропущенных периодов заполнены предыдущим наблюдением без использования будущих значений (это не реальные данные)." if lang == "ru"
+                         else f"{info['gaps']} missing periods were filled with the previous observation without future values (they are not real data).")
+        else:
+            notes.append(f"{info['gaps']} пропущенных периодов заполнены линейной интерполяцией (это не реальные данные)." if lang == "ru"
+                         else f"{info['gaps']} missing periods were filled by linear interpolation (they are not real data).")
     if info.get("duplicates"):
         notes.append(f"Несколько строк с одной датой ({info['duplicates']} лишних) объединены функцией «{agg}»." if lang == "ru"
                      else f"Several rows shared a date ({info['duplicates']} extra); they were combined with '{agg}'.")
@@ -259,6 +277,7 @@ def render_forecast_result(out, client="", title="", lang="en", agg="sum", notes
 <title>{_e(heading)}</title><style>{_CSS}</style></head><body><div class="page">
 <h1>{_e(heading)}</h1>
 <div class="meta">{(f"{_e(t['for'])}: <b>{_e(client)}</b><br>" if client else "")}{_e(t['target'])}: <b>{_e(target)}</b> &middot; {_e(t['horizon'])}: <b>{out['horizon']} {_e(t['periods'])}</b> &middot; {_e(t['history'])}: <b>{m.get('n_points')} {_e(t['points'])}</b></div>
+<section class="explanation">{explanation_html}</section>
 <div class="verdict"><h2 style="margin:0 0 8px">{_e(t['verdict'])}</h2><span class="badge {level}">{_e(t['level'][level])}</span><p>{_e(verdict_sentence(level, imp, lang, m.get('chosen')))}</p></div>
 <h2>{_e(t['chart'])}</h2>{_svg_chart(hist.iloc[-min(len(hist), 60):], fc, t)}
 <h2>{_e(t['forecast'])}</h2><div class="scroll"><table><tr><th>{_e(t['date'])}</th><th>{_e(t['value'])}</th><th>{_e(t['low_c'])}</th><th>{_e(t['high_c'])}</th></tr>{fc_rows}</table></div>

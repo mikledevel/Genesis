@@ -82,7 +82,7 @@ function sse(events) {
   ok(runningJob.querySelector('.job-status').textContent.includes('Cross-validating'), 'job progress is visible');
   runningJob.querySelector('.job-status button').click();
   await new Promise(r => setTimeout(r, 20));
-  ok(cancelled && runningJob.querySelector('.job-status').textContent.includes('cancelled'), 'cancel requests server cancellation and refreshes status');
+  ok(cancelled && runningJob.querySelector('.job-status [role=status]').textContent === 'Cancelled', 'cancel requests server cancellation and refreshes the localized terminal status');
   runningJob.remove();
   let recoverStatus = false;
   w.fetch = async () => ({ ok: recoverStatus, json: async () => ({ status: 'succeeded', result: { message: 'Recovered' } }) });

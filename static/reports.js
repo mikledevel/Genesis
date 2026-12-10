@@ -1,6 +1,6 @@
 /* Прогнозный отчёт: явное подтверждение данных и экспорт готового результата. */
 window.GenesisReports = (() => {
-  let dialog, uploaded, payload, ownerId, busy = false;
+  let dialog, ownerId;
   let language = localStorage.getItem('genesis-report-language') || (navigator.language.startsWith('ru') ? 'ru' : 'en');
   const ru = {
     'The metric needs numeric values. For decimal-comma CSV, save as XLSX or export with decimal points.':'Метрика должна содержать числа. Если CSV использует десятичную запятую, сохраните файл как XLSX или экспортируйте числа с точкой.',
@@ -48,11 +48,14 @@ window.GenesisReports = (() => {
     const el = text('button', label); el.type = 'button'; el.className = 'btn btn-secondary'; el.onclick = handler; return el;
   }
   async function download(jobId, lang, format, source, kind) {
+    const downloadOwner=currentUser?.id;
     source.disabled = true;
     try {
       const response = await apiFetch(API + (kind === 'quote' ? '/report-quotes/' : '/jobs/') + encodeURIComponent(jobId) + '/report?lang=' + lang + '&format=' + format);
       if (!response.ok) throw new Error(apiError(await response.json(), 'Could not download the report.'));
-      const url = URL.createObjectURL(await response.blob());
+      const blob=await response.blob();
+      if(currentUser?.id!==downloadOwner)return;
+      const url = URL.createObjectURL(blob);
       const link = document.createElement('a'); link.href = url; link.download = 'forecast-' + lang + '.' + format;
       document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) { toast(error.message || 'Report download failed', 'error'); }
@@ -76,9 +79,11 @@ window.GenesisReports = (() => {
     return el;
   }
   function open() {
-    if (dialog && ownerId !== currentUser?.id) { dialog.remove(); dialog = null; uploaded = null; payload = null; }
+    if (dialog && ownerId !== currentUser?.id) { dialog.remove(); dialog = null; }
     ownerId = currentUser?.id;
+    if (!ownerId) return;
     if (dialog) { dialog.showModal(); return; }
+    let uploaded=null,payload=null,busy=false;
     dialog = document.createElement('dialog'); dialog.className = 'workspace-dialog report-dialog';
     dialog.setAttribute('aria-labelledby', 'report-title');
     const head = document.createElement('div'); head.className = 'workspace-dialog-head';
@@ -97,6 +102,43 @@ window.GenesisReports = (() => {
     const settings = document.createElement('div'); content.append(settings);
     const status = text('p', 'Choose a file to begin.'); status.setAttribute('role', 'status'); content.append(status);
     const output = document.createElement('div'); content.append(output);
+    const accountId = ownerId, activeDialog = dialog;
+    const active = () => currentUser?.id === accountId && activeDialog.isConnected;
+    async function request(url, options) {
+      if (!active()) throw new Error(language==='ru'?'Аккаунт изменился. Откройте окно заново.':'Account changed. Reopen this window.');
+      const response = await apiFetch(url, options);
+      if (!active()) throw new Error(language==='ru'?'Аккаунт изменился. Откройте окно заново.':'Account changed. Reopen this window.');
+      return response;
+    }
+    const pendingKey='genesis-report-pending-'+accountId;
+    async function submit(body, key) {
+      sessionStorage.setItem(pendingKey,JSON.stringify({body,key}));
+      const response=await request(API+'/jobs',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify(body)});
+      const job=await response.json();
+      if(!response.ok)throw new Error(apiError(job,'The forecast could not be started.'));
+      sessionStorage.removeItem(pendingKey);
+      output.replaceChildren();setStatus('The report is being prepared. You can close this window and reopen the job from Recent reports.');
+      GenesisJobs.attach(output,job.job_id);
+    }
+    const pending=sessionStorage.getItem(pendingKey);
+    if(pending) {
+      const retry=button(language==='ru'?'Проверить отправленный запуск':'Recover submitted forecast',async()=>{
+        retry.disabled=true;
+        try { const saved=JSON.parse(pending);await submit(saved.body,saved.key);retry.remove(); }
+        catch(error){setStatus(error.message);retry.disabled=false;}
+      });content.append(retry);
+    }
+    request(API+'/auth/me').then(response=>response.json()).then(data=>{
+      if(!active() || data.user?.email_verified !== false)return;
+      const notice=text('p',language==='ru'?'Подтвердите email по ссылке из письма перед оплатой и запуском разового отчёта.':'Verify your email using the link in your message before paying for and starting a one-off report.');
+      const resend=button(language==='ru'?'Отправить письмо повторно':'Resend verification',async()=>{
+        resend.disabled=true;
+        try {const response=await request(API+'/auth/verify-email/resend',{method:'POST'});const result=await response.json();
+          if(!response.ok)throw new Error(apiError(result,'Verification is unavailable.'));
+          notice.textContent=result.status==='development_only'?(language==='ru'?'Локальная проверка: реальное письмо не отправлено.':'Local development: no real email was sent.'):(language==='ru'?'Письмо поставлено в очередь. Проверьте почту и папку «Спам».':'Verification queued. Check your inbox and spam folder.');
+        }catch(error){notice.textContent=error.message;}finally{resend.disabled=false;}
+      });content.prepend(notice,resend);
+    }).catch(()=>{});
     const setStatus = value => { status.textContent = tr(value); };
     file.onchange = async () => {
       if (busy || !file.files[0]) return;
@@ -105,7 +147,7 @@ window.GenesisReports = (() => {
       setStatus('Uploading and checking the table…');
       try {
         const form = new FormData(); form.append('file', file.files[0]);
-        const response = await apiFetch(API + '/agent/upload', { method: 'POST', body: form });
+        const response = await request(API + '/agent/upload', { method: 'POST', body: form });
         const data = await response.json();
         if (!response.ok || !data.dataset_id) throw new Error(apiError(data, 'The table could not be uploaded.'));
         uploaded = data;
@@ -126,7 +168,7 @@ window.GenesisReports = (() => {
           }
           check.disabled = true; setStatus('Checking frequency, gaps and available history…');
           try {
-            const preview = await apiFetch(API + '/forecasts/preview', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+            const preview = await request(API + '/forecasts/preview', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
             const result = await preview.json();
             if (!preview.ok) throw new Error(apiError(result, 'Data check failed.'));
             output.append(text('p', `${result.points} periods · frequency ${result.frequency} · ${result.gaps} gaps · ${result.duplicates} duplicate dates`));
@@ -135,14 +177,17 @@ window.GenesisReports = (() => {
             if (!result.can_run) { setStatus('The file passes the checks. Server execution is not enabled for this account. Arrange the one-off report and review with the pilot organiser; no money has been charged.'); return; }
             setStatus('Ready to run. This starts one server forecast job. Accuracy and calibrated intervals are not guaranteed.');
             const confirmed = {...payload};
+            const quoteChoice=document.createElement('select');
+            for(const quote of result.report_quotes || []) {
+              const option=document.createElement('option');option.value=quote.id;option.textContent=quote.title;quoteChoice.append(option);
+            }
+            if(quoteChoice.options.length)output.append(field(language==='ru'?'Оплаченный разовый отчёт':'Paid one-off report',quoteChoice));
             const start = button('Confirm and build report', async () => {
               start.disabled = true;
               try {
-                const response = await apiFetch(API + '/jobs', { method:'POST', headers:{'Content-Type':'application/json', 'Idempotency-Key': start.dataset.requestId || (start.dataset.requestId = crypto.randomUUID())}, body:JSON.stringify({kind:'forecast', payload:confirmed}) });
-                const job = await response.json();
-                if (!response.ok) throw new Error(apiError(job, 'The forecast could not be started.'));
-                output.replaceChildren(); setStatus('The report is being prepared. You can close this window and reopen the job from Recent reports.');
-                GenesisJobs.attach(output, job.job_id);
+                const body={kind:'forecast',payload:confirmed};
+                if(quoteChoice.value)body.report_quote_id=quoteChoice.value;
+                await submit(body,start.dataset.requestId || (start.dataset.requestId=crypto.randomUUID()));
               } catch (error) { setStatus(typeof error.message === 'string' ? error.message : 'Please check the data and retry.'); start.disabled = false; }
             });
             output.append(start);
@@ -156,7 +201,7 @@ window.GenesisReports = (() => {
     const recent = button('Recent reports', async () => {
       recent.disabled = true;
       try {
-        const response = await apiFetch(API + '/jobs');
+        const response = await request(API + '/jobs');
         if (!response.ok) throw new Error('Could not load recent reports');
         const jobs = (await response.json()).jobs.filter(job => job.kind === 'forecast');
         output.replaceChildren();
@@ -165,6 +210,28 @@ window.GenesisReports = (() => {
       } catch (error) { setStatus(error.message); }
       finally { recent.disabled = false; }
     });
+    const sources=button(language==='ru'?'Мои исходные таблицы':'My source tables',async()=>{
+      sources.disabled=true;
+      try {
+        const response=await request(API+'/datasets');const data=await response.json();
+        if(!response.ok)throw new Error(apiError(data,'Could not load source tables.'));
+        output.replaceChildren();
+        for(const table of data.datasets) {
+          const row=document.createElement('section');row.append(text('p',table.name));
+          const remove=button(language==='ru'?'Удалить исходную таблицу':'Delete source table',async()=>{
+            const message=language==='ru'?'Удалить исходную таблицу? Готовые отчёты и модели сохранятся и могут содержать исторические значения. Новый расчёт по удалённой таблице будет невозможен.':'Delete this source table? Saved reports and models remain and may contain historical values. New jobs will require a new upload.';
+            if(!window.confirm(message))return;remove.disabled=true;
+            try {
+              const response=await request(API+'/datasets/'+encodeURIComponent(table.id),{method:'DELETE'});const data=await response.json();
+              if(!response.ok)throw new Error(apiError(data,'Could not delete the source.'));
+              row.remove();if(uploaded?.dataset_id===table.id){uploaded=null;payload=null;settings.replaceChildren();file.value='';}
+              setStatus(language==='ru'?'Исходная таблица удалена. Сохранённые результаты доступны через «Мои отчёты».':'Source deleted. Saved results remain in Recent reports.');
+            }catch(error){setStatus(error.message);remove.disabled=false;}
+          });row.append(remove);output.append(row);
+        }
+        if(!data.datasets.length)output.append(text('p',language==='ru'?'Исходных таблиц нет.':'No source tables.'));
+      }catch(error){setStatus(error.message);}finally{sources.disabled=false;}
+    });content.append(sources);
     content.append(button(language === 'ru' ? 'Мой счёт и отчёт' : 'My quote and report', () => GenesisReportQuotes.open()),recent); document.body.append(dialog); dialog.showModal();
   }
   return { open, addDownloads };
