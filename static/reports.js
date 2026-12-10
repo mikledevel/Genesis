@@ -1,6 +1,6 @@
 /* Прогнозный отчёт: явное подтверждение данных и экспорт готового результата. */
 window.GenesisReports = (() => {
-  let dialog, uploaded, payload, ownerId, busy = false;
+  let dialog, ownerId;
   let language = localStorage.getItem('genesis-report-language') || (navigator.language.startsWith('ru') ? 'ru' : 'en');
   const ru = {
     'The metric needs numeric values. For decimal-comma CSV, save as XLSX or export with decimal points.':'Метрика должна содержать числа. Если CSV использует десятичную запятую, сохраните файл как XLSX или экспортируйте числа с точкой.',
@@ -79,10 +79,11 @@ window.GenesisReports = (() => {
     return el;
   }
   function open() {
-    if (dialog && ownerId !== currentUser?.id) { dialog.remove(); dialog = null; uploaded = null; payload = null; }
+    if (dialog && ownerId !== currentUser?.id) { dialog.remove(); dialog = null; }
     ownerId = currentUser?.id;
     if (!ownerId) return;
     if (dialog) { dialog.showModal(); return; }
+    let uploaded=null,payload=null,busy=false;
     dialog = document.createElement('dialog'); dialog.className = 'workspace-dialog report-dialog';
     dialog.setAttribute('aria-labelledby', 'report-title');
     const head = document.createElement('div'); head.className = 'workspace-dialog-head';

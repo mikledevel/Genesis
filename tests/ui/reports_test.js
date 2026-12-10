@@ -64,6 +64,16 @@ const findButton = label => [...w.document.querySelectorAll('button')].find(butt
   await findButton('Recover submitted forecast').onclick();
   const recovered=requests.filter(([url,o])=>url.endsWith('/jobs') && o.method==='POST').at(-1);
   assert(lost[1].headers['Idempotency-Key']===recovered[1].headers['Idempotency-Key']);assert(lost[1].body===recovered[1].body);
+  const originalFetch=w.apiFetch;let releaseSlow;
+  w.currentUser={id:'slow-owner'};w.GenesisReports.open();
+  w.apiFetch=async(url,o)=>url.endsWith('/upload')?{ok:true,json:()=>new Promise(resolve=>{releaseSlow=()=>resolve({dataset_id:'c'.repeat(32),rows:200,columns:['date','sales'],n_columns:2});})}:originalFetch(url,o);
+  const slowInput=w.document.querySelector('input[type=file]');Object.defineProperty(slowInput,'files',{value:[new w.File(['x'],'slow.csv')]});const slowUpload=slowInput.onchange();await tick();
+  w.currentUser={id:'fast-owner'};w.GenesisReports.open();w.apiFetch=originalFetch;mode='paid';
+  const fastInput=w.document.querySelector('input[type=file]');Object.defineProperty(fastInput,'files',{value:[new w.File(['x'],'fast.csv')]});await fastInput.onchange();
+  releaseSlow();await slowUpload;
+  fields=w.document.querySelectorAll('select');assert(fields.length>=2,'another account must not inherit an in-flight upload lock');fields[0].value='date';fields[1].value='sales';await findButton('Check data').onclick();
+  const latestPreview=requests.filter(([url])=>url.endsWith('/preview')).at(-1);
+  assert(JSON.parse(latestPreview[1].body).dataset_id==='a'.repeat(32),'late response from another account must not replace the current dataset');
   console.log('ALL REPORT UI CHECKS PASSED');
   dom.window.close();
 })().catch(error=>{console.error(error);process.exitCode=1;dom.window.close();});
